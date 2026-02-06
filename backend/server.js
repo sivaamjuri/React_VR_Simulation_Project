@@ -42,7 +42,6 @@ function log(msg) {
 }
 
 // Helper: Find project root (contains package.json or index.html)
-// Helper: Find project root (contains package.json or index.html)
 async function findProjectRoot(baseDir) {
     // Check top level
     if (await fs.pathExists(path.join(baseDir, 'package.json'))) return { path: baseDir, type: 'react' };
@@ -69,6 +68,11 @@ function startServer(projectInfo, port) {
     return new Promise((resolve, reject) => {
         try {
             if (type === 'static') {
+                // Kill port first
+                try {
+                    require('child_process').execSync(`npx -y kill-port ${port}`, { stdio: 'ignore' });
+                } catch (e) { }
+
                 log(`[${port}] Starting static server in ${projectDir}...`);
                 const out = fs.openSync(path.join(projectDir, 'static-server.log'), 'a');
                 const err = fs.openSync(path.join(projectDir, 'static-server.log'), 'a');
@@ -82,7 +86,7 @@ function startServer(projectInfo, port) {
                 });
 
                 serve.unref();
-                checkServerReady(port, serve, resolve, reject);
+                checkServerReady(port, '', { exitCode: null }, resolve, reject); // Mock process object for static
                 return;
             }
 
@@ -93,7 +97,6 @@ function startServer(projectInfo, port) {
 
             // Read package.json to find the right script and identify missing deps
             let studentPkg = {};
-            let masterPkg = {};
             try {
                 studentPkg = fs.readJsonSync(path.join(projectDir, 'package.json'));
             } catch (e) {
@@ -106,7 +109,6 @@ function startServer(projectInfo, port) {
             const runStart = async () => {
                 // Determine missing dependencies or version mismatches
                 const studentDeps = { ...(studentPkg.dependencies || {}), ...(studentPkg.devDependencies || {}) };
-                const masterDir = path.join(__dirname, 'master_project');
                 const masterPkg = fs.readJsonSync(path.join(masterDir, 'package.json'));
                 const masterDeps = { ...(masterPkg.dependencies || {}), ...(masterPkg.devDependencies || {}) };
 
@@ -163,8 +165,6 @@ function startServer(projectInfo, port) {
 
                 log(`[${port}] Using shared node_modules for speed...`);
                 try {
-                    const masterModules = path.join(masterDir, 'node_modules');
-                    const targetModules = path.join(projectDir, 'node_modules');
                     await fs.ensureSymlink(masterModules, targetModules, 'junction');
                 } catch (e) {
                     log(`[${port}] Symlink failed: ${e.message}`);
@@ -197,6 +197,11 @@ function startServer(projectInfo, port) {
                     // Give it a moment to start
                     await new Promise(r => setTimeout(r, 2000));
                 }
+
+                // Kill port first
+                try {
+                    require('child_process').execSync(`npx -y kill-port ${port}`, { stdio: 'ignore' });
+                } catch (e) { }
 
                 log(`[${port}] Starting server...`);
                 const logPath = path.join(projectDir, 'dev-server.log');
@@ -316,7 +321,7 @@ function checkServerReady(port, basePath, serverProcess, resolve, reject, logPat
 async function captureScreenshots(baseUrl, routes, outputDir) {
     await fs.ensureDir(outputDir);
     const browser = await chromium.launch();
-    const page = await browser.newPage();
+    const page = await browser.newPage({ deviceScaleFactor: 2 });
 
     for (const route of routes) {
         const url = `${baseUrl}${route}`;
@@ -329,29 +334,49 @@ async function captureScreenshots(baseUrl, routes, outputDir) {
             await page.setViewportSize({ width: 1280, height: 800 });
             await page.goto(url, { waitUntil: 'networkidle' });
 
-            // Inject CSS to disable animations/transitions
-            await page.addStyleTag({ content: '*, *::before, *::after { transition: none !important; animation: none !important; caret-color: transparent !important; }' });
+            // Inject CSS to disable animations/transitions and hide scrollbars
+            await page.addStyleTag({
+                content: `
+                *, *::before, *::after {
+                    transition: none !important;
+                    animation: none !important;
+                    caret-color: transparent !important;
+                }
+                /* Hide scrollbar for Chrome, Safari and Opera */
+                ::-webkit-scrollbar {
+                    display: none;
+                }
+                body {
+                    -ms-overflow-style: none;
+                    scrollbar-width: none;
+                }
+            `});
 
             // Wait a moment for any dynamic layout to settle
-            await page.waitForTimeout(1000);
+            await page.waitForTimeout(2500);
 
             await page.screenshot({ path: savePath, fullPage: true });
         } catch (e) {
             console.error(`Failed to capture ${url}:`, e);
+            log(`Capture failed used fallback for ${url}: ${e.message}`);
         }
     }
 
     await browser.close();
 }
 
-// Helper: Normalize image size by padding with transparency
+// Helper: Normalize image size by padding with white background
 function normalizeImage(img, width, height) {
     if (!img || !img.data || typeof img.bitblt !== 'function') {
         log('normalizeImage error: Invalid image object');
         return new PNG({ width, height });
     }
     if (img.width === width && img.height === height) return img;
+
     const newImg = new PNG({ width, height });
+    // Fill with white (255, 255, 255, 255) instead of default transparent
+    newImg.data.fill(255);
+
     img.bitblt(newImg, 0, 0, img.width, img.height, 0, 0);
     return newImg;
 }
@@ -366,6 +391,8 @@ function compareImages(img1Path, img2Path, diffOutputPath) {
 
         const raw1 = PNG.sync.read(fs.readFileSync(img1Path));
         const raw2 = PNG.sync.read(fs.readFileSync(img2Path));
+
+        log(`Comparing: Sol (${raw1.width}x${raw1.height}) vs Stu (${raw2.width}x${raw2.height})`);
 
         // Recreate PNG instances to ensure 'bitblt' method is available
         const img1 = new PNG({ width: raw1.width, height: raw1.height });
@@ -389,7 +416,7 @@ function compareImages(img1Path, img2Path, diffOutputPath) {
             diff.data,
             width,
             height,
-            { threshold: 0.01, includeAA: true, alpha: 0, diffMask: true }
+            { threshold: 0.1, includeAA: false, alpha: 0, diffMask: true }
         );
 
         // Save diff image
@@ -418,19 +445,139 @@ function compareImages(img1Path, img2Path, diffOutputPath) {
     }
 }
 
-
 // Serve static files from temp to show screenshots
 app.use('/temp', express.static(TEMP_DIR));
 
-app.post('/compare', upload.fields([{ name: 'solution' }, { name: 'student' }]), async (req, res) => {
-    const solutionFile = req.files['solution']?.[0];
-    const studentFiles = req.files['student'] || [];
+// SSE Clients
+const clients = {}; // runId -> { res, lastActivity }
 
-    if (!solutionFile || studentFiles.length === 0) {
-        return res.status(400).json({ error: 'Both solution and at least one student zip file are required.' });
+function notifyClient(runId, event, data) {
+    const client = clients[runId];
+    if (client && client.res) {
+        client.res.write(`event: ${event}\n`);
+        client.res.write(`data: ${JSON.stringify(data)}\n\n`);
     }
+}
 
-    const runId = Date.now().toString();
+app.get('/events/:runId', (req, res) => {
+    const { runId } = req.params;
+
+    // Set headers for SSE
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+
+    clients[runId] = { res, lastActivity: Date.now() };
+
+    // Heartbeat to keep connection alive
+    const interval = setInterval(() => {
+        res.write(': heartbeat\n\n');
+    }, 15000);
+
+    req.on('close', () => {
+        clearInterval(interval);
+        delete clients[runId];
+    });
+});
+
+// Helper: Recursive file scanner for code comparison
+async function getFilesHelper(dir, baseDir = dir) {
+    let results = [];
+    try {
+        const list = await fs.readdir(dir, { withFileTypes: true });
+        for (const file of list) {
+            const fullPath = path.join(dir, file.name);
+            const relativePath = path.relative(baseDir, fullPath).replace(/\\/g, '/'); // Normalize slashes
+
+            if (file.isDirectory()) {
+                if (['node_modules', '.git', 'dist', 'build', 'coverage', '.vscode', 'temp', 'uploads'].includes(file.name)) continue;
+                results = results.concat(await getFilesHelper(fullPath, baseDir));
+            } else {
+                // Ignore lock files, logs, and binaries not useful for code diff
+                if (['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'server.log', 'dev-server.log'].includes(file.name)) continue;
+                if (file.name.endsWith('.png') || file.name.endsWith('.jpg') || file.name.endsWith('.ico')) continue;
+                results.push(relativePath);
+            }
+        }
+    } catch (e) { console.error('Error scanning dir:', e); }
+    return results;
+}
+
+// Helper: Compare Code Content (Token-based Jaccard)
+function calculateTextSimilarity(text1, text2) {
+    const tokenize = (text) => {
+        return new Set(text.split(/[\s\W_]+/).filter(x => x.length > 1));
+    };
+
+    const t1 = tokenize(text1);
+    const t2 = tokenize(text2);
+
+    if (t1.size === 0 && t2.size === 0) return 100;
+    if (t1.size === 0 || t2.size === 0) return 0;
+
+    const intersection = new Set([...t1].filter(x => t2.has(x)));
+    const union = new Set([...t1, ...t2]);
+
+    return (intersection.size / union.size) * 100;
+}
+
+// Helper: Calculate Code Similarity (Content-Based)
+async function compareCodebase(solDir, stuDir) {
+    try {
+        // Filter: Only check src folder and App.jsx
+        const filteredFiles = (await getFilesHelper(solDir)).filter(f => {
+            const norm = f.replace(/\\/g, '/');
+            return norm.startsWith('src/') || norm.endsWith('App.jsx') || norm === 'App.jsx';
+        });
+
+        let totalFileScore = 0;
+        let fileCount = 0;
+
+        // Iterate through filtered files
+        for (const file of filteredFiles) {
+            const solPath = path.join(solDir, file);
+            const stuPath = path.join(stuDir, file);
+
+            // Only check text files (strict src/App.jsx check implicitly mostly covers code, but double check ext)
+            const ext = path.extname(file).toLowerCase();
+            const isText = ['.js', '.jsx', '.ts', '.tsx', '.css', '.html', '.json', '.md'].includes(ext);
+
+            if (await fs.pathExists(stuPath)) {
+                if (isText) {
+                    try {
+                        const solContent = await fs.readFile(solPath, 'utf8');
+                        const stuContent = await fs.readFile(stuPath, 'utf8');
+                        const sim = calculateTextSimilarity(solContent, stuContent);
+                        totalFileScore += sim;
+                    } catch (e) {
+                        // Read error, treat as 0
+                    }
+                } else {
+                    // Binary/other exists: Give 100% for existence
+                    totalFileScore += 100;
+                }
+            } else {
+                // Missing file
+                totalFileScore += 0;
+            }
+            fileCount++;
+        }
+
+        const averageScore = fileCount === 0 ? 100 : (totalFileScore / fileCount);
+
+        return {
+            score: averageScore,
+            details: `Scanned ${fileCount} files based on content`
+        };
+
+    } catch (e) {
+        log(`compareCodebase error: ${e.message}`);
+        return { score: 0, details: 'Error' };
+    }
+}
+
+async function processAnalysis(runId, solutionFile, studentFiles) {
     const runDir = path.join(TEMP_DIR, runId);
     const solExtractDir = path.join(runDir, 'solution_raw');
 
@@ -438,33 +585,48 @@ app.post('/compare', upload.fields([{ name: 'solution' }, { name: 'student' }]),
     const { performance } = require('perf_hooks');
     const startOverall = performance.now();
 
-    let solServer; // Declare solServer here to be accessible in finally block
+    let solServer;
 
     try {
+        notifyClient(runId, 'log', { message: `🚀 NEW RUN STARTED: ${runId}` });
+        notifyClient(runId, 'log', { message: `📁 Solution: ${solutionFile.originalname}` });
+        notifyClient(runId, 'progress', { stage: 'init', message: 'Initializing...', progress: 5 });
+
         // 1. Prepare Solution (Once)
-        log('Extracting Solution ZIP...');
+        notifyClient(runId, 'progress', { stage: 'solution_prep', message: 'Preparing Solution Environment...', progress: 10 });
+        notifyClient(runId, 'log', { message: '--- [STAGE 1] PREPARING SOLUTION ---' });
+
+        notifyClient(runId, 'log', { message: 'Extracting Solution ZIP...' });
         await fs.ensureDir(solExtractDir);
         new AdmZip(solutionFile.path).extractAllTo(solExtractDir, true);
 
         const solRoot = await findProjectRoot(solExtractDir);
         const solPort = 4000 + Math.floor(Math.random() * 500);
-        solServer = await startServer(solRoot, solPort); // Assign to solServer
+
+        notifyClient(runId, 'log', { message: `Starting Solution Server on port ${solPort}...` });
+        solServer = await startServer(solRoot, solPort);
+        notifyClient(runId, 'log', { message: '✅ Solution Server Ready' });
 
         const solScreenshotDir = path.join(runDir, 'solution', 'screenshots');
         await fs.ensureDir(solScreenshotDir);
 
-        log('Capturing Solution Screenshots...');
+        notifyClient(runId, 'log', { message: 'Capturing Solution Screenshots...' });
+        notifyClient(runId, 'progress', { stage: 'solution_capture', message: 'Capturing Solution Base Images...', progress: 15 });
+
         const routes = ['/'];
         await captureScreenshots(solServer.baseUrl, routes, solScreenshotDir);
+        notifyClient(runId, 'log', { message: '✅ Solution Screenshots Captured' });
 
-        // 2. Process Students in Batches (to avoid overloading CPU/RAM)
+        // 2. Process Students in Batches
+        notifyClient(runId, 'progress', { stage: 'processing_students', message: 'Processing Comparisons...', progress: 20 });
+
         const allResults = [];
-        const BATCH_SIZE = 2; // Process 2 students at a time
+        const BATCH_SIZE = 1;
 
         for (let i = 0; i < studentFiles.length; i += BATCH_SIZE) {
             const batch = studentFiles.slice(i, i + BATCH_SIZE);
             const batchPromises = batch.map(async (stuFile, index) => {
-                let stuServer; // Declare stuServer for cleanup within the batch item
+                let stuServer;
                 const stuId = `student_${i + index}`;
                 const stuExtractDir = path.join(runDir, stuId, 'raw');
                 const stuScreenshotDir = path.join(runDir, stuId, 'screenshots');
@@ -473,32 +635,46 @@ app.post('/compare', upload.fields([{ name: 'solution' }, { name: 'student' }]),
                 const tStart = performance.now();
                 let tUnzip = 0, tSetup = 0, tScreenshot = 0, tCompare = 0;
 
+                const currentParams = { index: i + index + 1, total: studentFiles.length, name: stuFile.originalname };
+                notifyClient(runId, 'current_student', currentParams);
+                notifyClient(runId, 'log', { message: `👉 Processing Student ${currentParams.index}/${currentParams.total}: ${stuFile.originalname}` });
+
                 try {
                     await fs.ensureDir(stuScreenshotDir);
                     await fs.ensureDir(diffScreenshotDir);
 
-                    log(`Processing ${stuFile.originalname}...`);
-
+                    notifyClient(runId, 'log', { message: `   -> Extracting...` });
                     const tUnzipStart = performance.now();
                     new AdmZip(stuFile.path).extractAllTo(stuExtractDir, true);
                     tUnzip = performance.now() - tUnzipStart;
 
                     const t0 = performance.now();
                     const stuRoot = await findProjectRoot(stuExtractDir);
+
+                    // --- NEW: Code Similarity Check ---
+                    notifyClient(runId, 'log', { message: `   -> Analyzing Code Structure...` });
+                    const codeAnalysis = await compareCodebase(solRoot.path, stuRoot.path);
+                    notifyClient(runId, 'log', { message: `      - Code Score: ${Math.round(codeAnalysis.score)}% (${codeAnalysis.details})` });
+                    // ----------------------------------
+
                     const stuPort = 5000 + (i * 10) + (index + Math.floor(Math.random() * 100));
 
-                    stuServer = await startServer(stuRoot, stuPort); // Assign to stuServer
+                    notifyClient(runId, 'log', { message: `   -> Starting Server on port ${stuPort}...` });
+                    stuServer = await startServer(stuRoot, stuPort);
                     tSetup = performance.now() - t0;
+                    notifyClient(runId, 'log', { message: `   -> Server Ready` });
 
                     const t1 = performance.now();
+                    notifyClient(runId, 'log', { message: `   -> Capturing Screenshots...` });
                     await captureScreenshots(stuServer.baseUrl, routes, stuScreenshotDir);
                     tScreenshot = performance.now() - t1;
 
                     // Compare
                     const pageResults = {};
-                    let totalScore = 0;
+                    let totalVisualScore = 0;
 
                     const t2 = performance.now();
+                    notifyClient(runId, 'log', { message: `   -> Comparing Images...` });
                     for (const route of routes) {
                         const fileName = route === '/' ? 'index.png' : `${route.replace(/\//g, '')}.png`;
                         const solImg = path.join(solScreenshotDir, fileName);
@@ -514,14 +690,19 @@ app.post('/compare', upload.fields([{ name: 'solution' }, { name: 'student' }]),
                             studentImage: `/temp/${runId}/${stuId}/screenshots/${fileName}`,
                             solutionImage: `/temp/${runId}/solution/screenshots/${fileName}`
                         };
-                        totalScore += parseFloat(score);
+                        totalVisualScore += parseFloat(score);
+                        notifyClient(runId, 'log', { message: `      - ${name} Visual: ${score}%` });
                     }
                     tCompare = performance.now() - t2;
 
-                    let finalOverall = (totalScore / routes.length);
+                    // Final Score Calculation: 70% Visual, 30% Code
+                    let avgVisual = (totalVisualScore / routes.length);
+                    let finalOverall = (avgVisual * 0.7) + (codeAnalysis.score * 0.3);
+
                     finalOverall = Math.max(0, Math.min(100, finalOverall));
 
                     const totalTimeNum = performance.now() - tStart;
+                    notifyClient(runId, 'log', { message: `   ✅ Finished ${stuFile.originalname}: ${Math.round(finalOverall)}% | Time: ${(totalTimeNum / 1000).toFixed(2)}s` });
 
                     return {
                         studentName: stuFile.originalname,
@@ -537,7 +718,8 @@ app.post('/compare', upload.fields([{ name: 'solution' }, { name: 'student' }]),
                         }
                     };
                 } catch (err) {
-                    log(`Failed to process ${stuFile.originalname}: ${err.message}`);
+                    console.error(`   ❌ Failed to process ${stuFile.originalname}: ${err.message}`);
+                    notifyClient(runId, 'log', { message: `❌ Failed to process ${stuFile.originalname}: ${err.message}` });
                     return {
                         studentName: stuFile.originalname,
                         status: 'error',
@@ -553,26 +735,32 @@ app.post('/compare', upload.fields([{ name: 'solution' }, { name: 'student' }]),
 
             const batchResults = await Promise.all(batchPromises);
             allResults.push(...batchResults);
+
+            // Calculate progress
+            const progress = 20 + Math.floor(((i + batch.length) / studentFiles.length) * 75);
+            notifyClient(runId, 'progress', { stage: 'processing_students', message: `Processed ${i + batch.length}/${studentFiles.length} students`, progress: progress });
         }
 
         const overallTime = ((performance.now() - startOverall) / 1000).toFixed(2) + 's';
-        res.json({
+
+        notifyClient(runId, 'log', { message: `🏁 RUN COMPLETE in ${overallTime}` });
+
+        const finalData = {
             runId,
             results: allResults,
             timings: { overall: overallTime }
-        });
+        };
+
+        notifyClient(runId, 'complete', finalData);
+
 
     } catch (error) {
-        res.status(500).json({ error: error.message, stack: error.stack });
+        console.error('❌ FATAL ERROR IN RUN:', error);
+        notifyClient(runId, 'error', { message: error.message });
     } finally {
         // Cleanup processes just in case
         if (solServer?.process) {
             spawn("taskkill", ["/pid", solServer.process.pid, '/f', '/t']);
-        }
-        if (stuServer?.process) { // stuServer might not be defined in this scope if batch logic failed, so check carefully
-            // Actually stuServer is inside the map loop, so it's not available here. 
-            // We rely on the finally block inside the map to kill student servers.
-            // But let's keep it safe.
         }
 
         // Clean uploads
@@ -583,7 +771,39 @@ app.post('/compare', upload.fields([{ name: 'solution' }, { name: 'student' }]),
             }
         }
     }
+}
 
+app.post('/compare', upload.fields([{ name: 'solution' }, { name: 'student' }]), (req, res) => {
+    const solutionFile = req.files['solution']?.[0];
+    const studentFiles = req.files['student'] || [];
+
+    if (!solutionFile || studentFiles.length === 0) {
+        return res.status(400).json({ error: 'Both solution and at least one student zip file are required.' });
+    }
+
+    const runId = Date.now().toString();
+
+    // Respond immediately with the runId so the frontend can connect to SSE
+    res.json({ runId, status: 'initializing', message: 'Upload received. Starting analysis...' });
+
+    // Start processing in background
+    processAnalysis(runId, solutionFile, studentFiles);
+});
+
+app.get('/health', (req, res) => res.send('OK'));
+
+// Global Error Handler
+app.use((err, req, res, next) => {
+    console.error('Unhandled Error:', err);
+    // Write to a separate debug log to ensure capture
+    try {
+        fs.appendFileSync(path.join(__dirname, 'server_error.log'), `[${new Date().toISOString()}] ${err.stack}\n`);
+    } catch (e) { }
+
+    if (res.headersSent) {
+        return next(err);
+    }
+    res.status(500).json({ error: err.message || 'Unknown Server Error', stack: process.env.NODE_ENV === 'production' ? null : err.stack });
 });
 
 app.listen(PORT, () => {
